@@ -9,6 +9,7 @@ import { API_BASE as API } from '../lib/api'
 import type { AppItem, Profile, Settings } from '../lib/types'
 import { scoreClass, statusBadge, isProviderActive, isUsingFreeAllowance } from '../lib/types'
 import { LoadingBlock } from '../components/ui'
+import { HorizontalMeterList } from '../components/MiniCharts'
 import type { AppsFilter } from './Applications'
 
 interface DashboardProps {
@@ -28,18 +29,21 @@ export function DashboardView({ onOpenApp, onNewApp, onSmartPaste, onGoTo, userN
   const [resumeCount, setResumeCount] = useState(0)
 
   useEffect(() => {
-    fetch(`${API}/api/applications`)
+    const controller = new AbortController()
+    const { signal } = controller
+    fetch(`${API}/api/applications`, { signal })
       .then(r => r.json())
       .then(d => setApps(Array.isArray(d) ? d : []))
-      .catch(() => setApps([]))
-    fetch(`${API}/api/profile`)
+      .catch(() => { if (!signal.aborted) setApps([]) })
+    fetch(`${API}/api/profile`, { signal })
       .then(r => r.json())
       .then(d => setProfile(d && d.resume_text !== undefined ? d : null))
-      .catch(() => setProfile(null))
-    fetch(`${API}/api/resumes`)
+      .catch(() => { if (!signal.aborted) setProfile(null) })
+    fetch(`${API}/api/resumes`, { signal })
       .then(r => r.json())
       .then(d => setResumeCount(Array.isArray(d?.resumes) ? d.resumes.length : 0))
-      .catch(() => setResumeCount(0))
+      .catch(() => { if (!signal.aborted) setResumeCount(0) })
+    return () => controller.abort()
   }, [])
 
   if (apps === null) return <LoadingBlock label="Loading your dashboard…" />
@@ -295,6 +299,22 @@ export function DashboardView({ onOpenApp, onNewApp, onSmartPaste, onGoTo, userN
                   <div className="app-position">{best.position}</div>
                 </div>
                 <button className="btn btn-ghost btn-sm" onClick={() => onOpenApp(best.id)}>Open</button>
+              </div>
+            </div>
+          )}
+
+          {/* Pipeline & Match Distribution */}
+          {apps.length > 0 && (
+            <div className="card">
+              <div className="card-header"><TrendingUpIcon size={15} color="var(--accent-light)" /><span className="card-title">Pipeline & Match Breakdown</span></div>
+              <div className="card-body flex flex-col gap-16">
+                <HorizontalMeterList
+                  items={[
+                    { label: 'Analyzed', count: analyzed.length, total: apps.length, color: 'var(--color-primary)' },
+                    { label: 'Applied', count: applied.length, total: apps.length, color: 'var(--success, #16a34a)' },
+                    { label: 'Strong match (75%+)', count: analyzed.filter(a => a.match_score >= 75).length, total: Math.max(1, analyzed.length), color: '#8b5cf6' },
+                  ]}
+                />
               </div>
             </div>
           )}

@@ -8,11 +8,15 @@ Analyzes candidate resume signals to:
 4. Generate 1-click deep-search URLs across major curated job boards.
 """
 
+import html
 import json
 import os
 import re
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
+
+import requests as _requests
 
 # Load curated job boards catalog
 _DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -201,4 +205,242 @@ def get_personalized_job_recommendations(
         "location": location,
         "board_links": board_links,
         "total_boards": len(board_links),
+    }
+
+
+# ── Live Multi-Board Job Aggregation & Profile Matching ──────────────────────
+
+_SEARCH_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+
+def _strip_html(raw: str) -> str:
+    text = html.unescape(re.sub(r"<[^>]+>", " ", raw or ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _fetch_remotive(query: str) -> List[Dict[str, Any]]:
+    r = _requests.get(
+        "https://remotive.com/api/remote-jobs",
+        params={"search": query, "limit": 25},
+        headers={"User-Agent": _SEARCH_UA},
+        timeout=8,
+    )
+    r.raise_for_status()
+    out: List[Dict[str, Any]] = []
+    for j in (r.json().get("jobs") or [])[:25]:
+        desc = _strip_html(j.get("description", ""))
+        out.append({
+            "id": f"remotive-{j.get('id')}",
+            "title": (j.get("title") or "").strip(),
+            "company": (j.get("company_name") or "").strip(),
+            "location": (j.get("candidate_required_location") or "Remote").strip(),
+            "source": "Remotive",
+            "url": (j.get("url") or "").strip(),
+            "posted_at": (j.get("publication_date") or "")[:10],
+            "salary": (j.get("salary") or "").strip(),
+            "tags": [str(t) for t in (j.get("tags") or [])[:8]],
+            "description": desc[:6000],
+            "snippet": desc[:220] + ("…" if len(desc) > 220 else ""),
+        })
+    return out
+
+
+def _fetch_arbeitnow(_query: str) -> List[Dict[str, Any]]:
+    r = _requests.get(
+        "https://www.arbeitnow.com/api/job-board-api",
+        headers={"User-Agent": _SEARCH_UA},
+        timeout=8,
+    )
+    r.raise_for_status()
+    out: List[Dict[str, Any]] = []
+    for j in (r.json().get("data") or [])[:60]:
+        desc = _strip_html(j.get("description", ""))
+        loc = (j.get("location") or "").strip() or ("Remote" if j.get("remote") else "Europe")
+        if j.get("remote") and "remote" not in loc.lower():
+            loc = f"{loc} · Remote"
+        out.append({
+            "id": f"arbeitnow-{j.get('slug')}",
+            "title": (j.get("title") or "").strip(),
+            "company": (j.get("company_name") or "").strip(),
+            "location": loc,
+            "source": "Arbeitnow",
+            "url": (j.get("url") or "").strip(),
+            "posted_at": "",
+            "salary": "",
+            "tags": [str(t) for t in (j.get("tags") or [])[:8]],
+            "description": desc[:6000],
+            "snippet": desc[:220] + ("…" if len(desc) > 220 else ""),
+        })
+    return out
+
+
+def _fetch_remoteok(_query: str) -> List[Dict[str, Any]]:
+    r = _requests.get(
+        "https://remoteok.com/api",
+        headers={"User-Agent": _SEARCH_UA},
+        timeout=8,
+    )
+    r.raise_for_status()
+    data = r.json()
+    items = data[1:] if isinstance(data, list) and len(data) > 1 else []
+    out: List[Dict[str, Any]] = []
+    for j in items[:50]:
+        if not isinstance(j, dict) or not j.get("position"):
+            continue
+        desc = _strip_html(j.get("description", ""))
+        sal_min, sal_max = j.get("salary_min"), j.get("salary_max")
+        salary = f"${sal_min:,}–${sal_max:,}" if sal_min and sal_max else ""
+        out.append({
+            "id": f"remoteok-{j.get('id')}",
+            "title": (j.get("position") or "").strip(),
+            "company": (j.get("company") or "").strip(),
+            "location": (j.get("location") or "Remote").strip(),
+            "source": "RemoteOK",
+            "url": (j.get("url") or "").strip(),
+            "posted_at": (j.get("date") or "")[:10],
+            "salary": salary,
+            "tags": [str(t) for t in (j.get("tags") or [])[:8]],
+            "description": desc[:6000],
+            "snippet": desc[:220] + ("…" if len(desc) > 220 else ""),
+        })
+    return out
+
+
+def _fetch_jobicy(query: str) -> List[Dict[str, Any]]:
+    tag = re.sub(r"[^a-zA-Z0-9]+", " ", query).strip().split(" ")[0] if query.strip() else ""
+    params: Dict[str, Any] = {"count": 25}
+    if tag:
+        params["tag"] = tag
+    r = _requests.get(
+        "https://jobicy.com/api/v2/remote-jobs",
+        params=params,
+        headers={"User-Agent": _SEARCH_UA},
+        timeout=8,
+    )
+    r.raise_for_status()
+    out: List[Dict[str, Any]] = []
+    for j in (r.json().get("jobs") or [])[:25]:
+        desc = _strip_html(j.get("jobDescription") or j.get("jobExcerpt") or "")
+        out.append({
+            "id": f"jobicy-{j.get('id')}",
+            "title": html.unescape(j.get("jobTitle") or "").strip(),
+            "company": html.unescape(j.get("companyName") or "").strip(),
+            "location": (j.get("jobGeo") or "Remote").strip(),
+            "source": "Jobicy",
+            "url": (j.get("url") or "").strip(),
+            "posted_at": (j.get("pubDate") or "")[:10],
+            "salary": "",
+            "tags": [str(j.get("jobIndustry") or ""), str(j.get("jobLevel") or "")],
+            "description": desc[:6000],
+            "snippet": desc[:220] + ("…" if len(desc) > 220 else ""),
+        })
+    return out
+
+
+def _score_job_against_profile(
+    job: Dict[str, Any],
+    query_tokens: List[str],
+    location_tokens: List[str],
+    skills: List[str],
+    primary_title: str,
+) -> Optional[Dict[str, Any]]:
+    haystack = " ".join([
+        job.get("title", ""),
+        job.get("company", ""),
+        job.get("location", ""),
+        " ".join(job.get("tags") or []),
+        job.get("description", "")[:2000],
+    ]).lower()
+    title_lower = job.get("title", "").lower()
+
+    # Relevance filter: if user gave a query, require at least one query token
+    # (or 1+ profile skill if query is very broad) to match.
+    q_hits = sum(1 for tok in query_tokens if tok in haystack)
+    if query_tokens and q_hits == 0:
+        return None
+
+    matched_skills = [s for s in skills if re.search(rf"\b{re.escape(s.lower())}\b", haystack)]
+    title_words = [w for w in re.split(r"\W+", primary_title.lower()) if len(w) > 2]
+    title_hits = sum(1 for w in title_words if w in title_lower)
+
+    score = 35
+    if query_tokens:
+        score += min(30, round(30 * (q_hits / len(query_tokens))))
+    if skills:
+        score += min(25, round(25 * (len(matched_skills) / min(len(skills), 6))))
+    if title_hits > 0:
+        score += min(8, title_hits * 4)
+    if location_tokens and any(lt in job.get("location", "").lower() for lt in location_tokens):
+        score += 5
+
+    scored = dict(job)
+    scored["match_score"] = max(25, min(98, score))
+    scored["matched_skills"] = matched_skills[:8]
+    return scored
+
+
+def live_search_jobs(
+    query: str,
+    resume_text: str = "",
+    parsed_profile: Optional[Dict[str, Any]] = None,
+    location: str = "",
+    limit: int = 15,
+) -> Dict[str, Any]:
+    """
+    Search multiple public job boards concurrently, score each posting against
+    the user's resume/profile, and return the top matched listings.
+    """
+    profile_data = extract_search_profile_from_resume(resume_text, parsed_profile)
+    effective_query = (query or "").strip() or profile_data.get("primary_title") or "software engineer"
+    query_tokens = [t.lower() for t in re.split(r"[\s,/+]+", effective_query) if len(t) >= 2]
+    location_tokens = [t.lower() for t in re.split(r"[\s,/+]+", location or "") if len(t) >= 2]
+    skills = profile_data.get("detected_skills") or []
+    primary_title = profile_data.get("primary_title") or ""
+
+    fetchers = {
+        "Remotive": lambda: _fetch_remotive(effective_query),
+        "Arbeitnow": lambda: _fetch_arbeitnow(effective_query),
+        "RemoteOK": lambda: _fetch_remoteok(effective_query),
+        "Jobicy": lambda: _fetch_jobicy(effective_query),
+    }
+
+    raw_jobs: List[Dict[str, Any]] = []
+    sources_ok: List[str] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        future_map = {pool.submit(fn): name for name, fn in fetchers.items()}
+        for fut in as_completed(future_map):
+            name = future_map[fut]
+            try:
+                items = fut.result()
+                if items:
+                    sources_ok.append(name)
+                    raw_jobs.extend(items)
+            except Exception as exc:
+                print(f"[live_search] {name} failed: {exc}")
+
+    seen: set[tuple[str, str]] = set()
+    matched: List[Dict[str, Any]] = []
+    for j in raw_jobs:
+        if not j.get("title") or not j.get("url"):
+            continue
+        dedup_key = (j.get("company", "").lower(), j.get("title", "").lower())
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        scored = _score_job_against_profile(j, query_tokens, location_tokens, skills, primary_title)
+        if scored:
+            matched.append(scored)
+
+    matched.sort(key=lambda x: (x["match_score"], x.get("posted_at", "")), reverse=True)
+    capped_limit = max(1, min(int(limit or 15), 25))
+    return {
+        "query": effective_query,
+        "location": location or "Any / Remote",
+        "sources_queried": list(fetchers.keys()),
+        "sources_succeeded": sorted(sources_ok),
+        "total_found": len(matched),
+        "jobs": matched[:capped_limit],
     }

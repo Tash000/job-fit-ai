@@ -287,6 +287,35 @@ export interface AdminUser {
 
 export interface AdminUserDetail extends AdminUser {
   recent_applications: AppItem[]
+  daily_activity?: Array<{ date: string; count: number }>
+}
+
+export interface AdminTelemetry {
+  days: number
+  kpis: {
+    total_requests: number
+    total_actions: number
+    active_users: number
+    error_rate_pct: number
+    avg_latency_ms: number
+    p95_latency_ms: number
+  }
+  daily_series: Array<{
+    date: string
+    requests: number
+    errors: number
+    actions: number
+    avg_latency_ms: number
+  }>
+  action_breakdown: Array<{ action: string; count: number }>
+  top_endpoints: Array<{
+    method: string
+    endpoint: string
+    count: number
+    errors: number
+    avg_latency_ms: number
+    p95_latency_ms: number
+  }>
 }
 
 export interface AdminActivityItem {

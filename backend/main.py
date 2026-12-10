@@ -50,6 +50,7 @@ from services.job_scraper import scrape_url
 from services.job_search import (
     generate_board_links,
     get_personalized_job_recommendations,
+    live_search_jobs,
     load_job_boards,
 )
 from services.parser import parse_pdf
@@ -92,6 +93,43 @@ app.add_middleware(
     expose_headers=["Content-Disposition"],
 )
 app.add_middleware(security.SecurityHeadersMiddleware)
+
+
+@app.middleware("http")
+async def _telemetry_middleware(request: Request, call_next):
+    """Record lightweight API latency & status metrics for the Admin telemetry dashboard."""
+    path = request.url.path or ""
+    if not path.startswith("/api/") or request.method == "OPTIONS":
+        return await call_next(request)
+
+    import time as _time
+    start = _time.perf_counter()
+    response = await call_next(request)
+    duration_ms = max(0, int((_time.perf_counter() - start) * 1000))
+
+    # Normalize numeric path IDs (e.g. /api/applications/12/analyze -> /api/applications/{id}/analyze)
+    import re as _re
+    norm_path = _re.sub(r"/\d+(?=/|$)", "/{id}", path)[:120]
+    try:
+        uid = ""
+        auth_hdr = request.headers.get("Authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            try:
+                uid = security._decode_supabase_token(auth_hdr[7:].strip())
+            except Exception:
+                uid = ""
+        with db.SessionLocal() as s:
+            s.add(db.RequestMetric(
+                method=request.method[:10],
+                endpoint=norm_path,
+                status_code=response.status_code,
+                duration_ms=duration_ms,
+                user_id=uid,
+            ))
+            s.commit()
+    except Exception:
+        pass
+    return response
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -178,6 +216,12 @@ class JobExtractRequest(BaseModel):
 
 class JobScrapeRequest(BaseModel):
     url: str
+
+
+class LiveJobSearchRequest(BaseModel):
+    query: str = ""
+    location: str = ""
+    limit: int = 15
 
 
 class CoverLetterRefineRequest(BaseModel):
@@ -1065,6 +1109,23 @@ def generate_custom_board_searches(
     boards = load_job_boards()
     links = generate_board_links(boards, query=payload.query, location=payload.location or "remote")
     return {"query": payload.query, "location": payload.location or "remote", "board_links": links}
+
+
+@app.post("/api/jobs/live-search")
+def search_live_jobs(
+    payload: LiveJobSearchRequest,
+    user_id: str = Depends(authed_user),
+    db_session: Session = Depends(db.get_db),
+):
+    """Search multiple live job boards concurrently and rank results against the user's profile."""
+    profile_row = _get_or_create_profile(db_session, user_id)
+    return live_search_jobs(
+        query=payload.query,
+        resume_text=profile_row.resume_text or "",
+        parsed_profile=profile_row.parsed_profile or {},
+        location=payload.location,
+        limit=payload.limit,
+    )
 
 
 @app.post("/api/jobs/extract")
@@ -1980,6 +2041,24 @@ def admin_user_detail(uid: str, user_id: str = Depends(_require_admin), db_sessi
         .limit(10)
         .all()
     )
+    # 14-day daily activity series for the user's activity graph
+    since = datetime.utcnow() - timedelta(days=13)
+    logs = (
+        db_session.query(db.ActivityLog)
+        .filter(db.ActivityLog.user_id == uid, db.ActivityLog.created_at >= since)
+        .all()
+    )
+    day_counts: Dict[str, int] = {}
+    for offset in range(14):
+        d_str = (since + timedelta(days=offset)).strftime("%Y-%m-%d")
+        day_counts[d_str] = 0
+    for lg in logs:
+        if lg.created_at:
+            key = lg.created_at.strftime("%Y-%m-%d")
+            if key in day_counts:
+                day_counts[key] += 1
+    daily_activity = [{"date": k, "count": v} for k, v in day_counts.items()]
+
     return {
         "user_id": uid,
         "email": email,
@@ -1993,6 +2072,7 @@ def admin_user_detail(uid: str, user_id: str = Depends(_require_admin), db_sessi
         "resume_limit": srow.resume_limit if srow else None,
         "is_admin": is_admin,
         "recent_applications": [_app_summary(r) for r in recent],
+        "daily_activity": daily_activity,
     }
 
 
@@ -2109,6 +2189,105 @@ def admin_activity(
         }
         for r in rows
     ]
+
+
+@app.get("/api/admin/telemetry")
+def admin_telemetry(
+    days: int = 7,
+    user_id: str = Depends(_require_admin),
+    db_session: Session = Depends(db.get_db),
+):
+    """Platform KPIs, daily activity/latency series, and per-endpoint response times."""
+    days = min(max(days, 1), 30)
+    since = datetime.utcnow() - timedelta(days=days - 1)
+    metrics = (
+        db_session.query(db.RequestMetric)
+        .filter(db.RequestMetric.created_at >= since)
+        .all()
+    )
+    act_rows = (
+        db_session.query(db.ActivityLog)
+        .filter(db.ActivityLog.created_at >= since)
+        .all()
+    )
+
+    total_requests = len(metrics)
+    error_count = sum(1 for m in metrics if m.status_code >= 400)
+    durations = sorted(m.duration_ms for m in metrics)
+    avg_latency = round(sum(durations) / total_requests) if total_requests else 0
+    p95_idx = min(len(durations) - 1, int(len(durations) * 0.95)) if durations else 0
+    p95_latency = durations[p95_idx] if durations else 0
+    active_users = len({m.user_id for m in metrics if m.user_id} | {a.user_id for a in act_rows if a.user_id})
+    error_rate = round((error_count / total_requests) * 100, 1) if total_requests else 0.0
+
+    # Daily buckets
+    day_buckets: Dict[str, Dict[str, Any]] = {}
+    for offset in range(days):
+        d_str = (since + timedelta(days=offset)).strftime("%Y-%m-%d")
+        day_buckets[d_str] = {"date": d_str, "requests": 0, "errors": 0, "actions": 0, "_lat": []}
+    for m in metrics:
+        if m.created_at:
+            k = m.created_at.strftime("%Y-%m-%d")
+            if k in day_buckets:
+                day_buckets[k]["requests"] += 1
+                if m.status_code >= 400:
+                    day_buckets[k]["errors"] += 1
+                day_buckets[k]["_lat"].append(m.duration_ms)
+    for a in act_rows:
+        if a.created_at:
+            k = a.created_at.strftime("%Y-%m-%d")
+            if k in day_buckets:
+                day_buckets[k]["actions"] += 1
+
+    daily_series = []
+    for b in day_buckets.values():
+        lats = b.pop("_lat")
+        b["avg_latency_ms"] = round(sum(lats) / len(lats)) if lats else 0
+        daily_series.append(b)
+
+    # Action breakdown
+    action_counts: Dict[str, int] = {}
+    for a in act_rows:
+        action_counts[a.action] = action_counts.get(a.action, 0) + 1
+    action_breakdown = [
+        {"action": k, "count": v}
+        for k, v in sorted(action_counts.items(), key=lambda x: x[1], reverse=True)
+    ]
+
+    # Endpoint breakdown
+    ep_map: Dict[tuple, List[int]] = {}
+    ep_err: Dict[tuple, int] = {}
+    for m in metrics:
+        key = (m.method, m.endpoint)
+        ep_map.setdefault(key, []).append(m.duration_ms)
+        if m.status_code >= 400:
+            ep_err[key] = ep_err.get(key, 0) + 1
+    top_endpoints = []
+    for (method, ep), durs in sorted(ep_map.items(), key=lambda x: len(x[1]), reverse=True)[:10]:
+        s_durs = sorted(durs)
+        top_endpoints.append({
+            "method": method,
+            "endpoint": ep,
+            "count": len(durs),
+            "errors": ep_err.get((method, ep), 0),
+            "avg_latency_ms": round(sum(s_durs) / len(s_durs)),
+            "p95_latency_ms": s_durs[min(len(s_durs) - 1, int(len(s_durs) * 0.95))],
+        })
+
+    return {
+        "days": days,
+        "kpis": {
+            "total_requests": total_requests,
+            "total_actions": len(act_rows),
+            "active_users": active_users,
+            "error_rate_pct": error_rate,
+            "avg_latency_ms": avg_latency,
+            "p95_latency_ms": p95_latency,
+        },
+        "daily_series": daily_series,
+        "action_breakdown": action_breakdown,
+        "top_endpoints": top_endpoints,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
