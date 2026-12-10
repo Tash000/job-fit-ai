@@ -30,3 +30,18 @@ export function saveCachedSettings(userId: string, settings: Settings) {
     /* storage unavailable — ignore */
   }
 }
+
+export function clearCachedSettings(userId?: string) {
+  try {
+    if (userId) {
+      localStorage.removeItem(cacheKey(userId))
+      return
+    }
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i)
+      if (k?.startsWith('vitralume:settings:')) localStorage.removeItem(k)
+    }
+  } catch {
+    /* storage unavailable — ignore */
+  }
+}
