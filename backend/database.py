@@ -283,8 +283,8 @@ class ActivityLog(Base):
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
-# "gemini-3.5-flash" is the default model offered when adding a new model.
-DEFAULT_GEMINI_MODELS = ["gemini-3.5-flash", "gemini-1.5-pro", "gemini-2.0-flash"]
+# "gemini-2.5-flash" is the primary default model; followed by 2.0-flash and 2.5-pro.
+DEFAULT_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-pro"]
 
 # ── Per-account limits ────────────────────────────────────────────────────────
 MAX_ANALYSES_PER_USER = 500   # max stored job analyses per account

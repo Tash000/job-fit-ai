@@ -124,7 +124,7 @@ def _call_llm(
         if not (_GENAI_AVAILABLE and gemini_candidates):
             return None
         for key in gemini_candidates:
-            for model_name in ["gemini-2.5-flash", "gemini-1.5-flash"]:
+            for model_name in ["gemini-2.5-flash", "gemini-2.0-flash"]:
                 try:
                     client = _genai.Client(api_key=key)
                     resp = client.models.generate_content(

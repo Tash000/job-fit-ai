@@ -54,9 +54,36 @@ _RATE_LIMIT_PHRASES = (
     "too many requests", "rateLimitExceeded", "rate_limit",
 )
 
+_EXPIRED_KEY_PHRASES = (
+    "expired", "api_key_invalid", "api key not valid", "invalid api key",
+    "401", "403", "unauthorized", "permission_denied",
+)
+_UNREACHABLE_PHRASES = (
+    "unreachable", "connection", "timed out", "timeout", "dns", "name resolution",
+    "502", "503", "504", "ssl", "network",
+)
+_MODEL_NOT_FOUND_PHRASES = ("404", "not_found", "is not found", "not supported for generatecontent")
+
+
 def _is_rate_limit_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(p in msg for p in _RATE_LIMIT_PHRASES)
+
+
+def _classify_provider_error(exc: Optional[Exception], action: str) -> str:
+    """Return an actionable user-facing message for the last provider failure."""
+    if exc is None:
+        return f"{action} failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
+    msg = str(exc).lower()
+    if any(p in msg for p in _EXPIRED_KEY_PHRASES):
+        return f"{action} failed — your API key is expired or invalid. Update it in Settings and try again."
+    if _is_rate_limit_error(exc):
+        return f"{action} failed — API quota or rate limit exceeded. Add another key or try again shortly."
+    if any(p in msg for p in _UNREACHABLE_PHRASES):
+        return f"{action} failed — AI provider is unreachable right now. Check your network or switch provider in Settings."
+    if any(p in msg for p in _MODEL_NOT_FOUND_PHRASES):
+        return f"{action} failed — configured AI model was not found. Reset or update your model list in Settings."
+    return f"{action} failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
 
 
 def _parse_json_response(raw: str) -> Any:
@@ -77,7 +104,7 @@ class _GeminiBackend:
 
     def __init__(self, api_keys: List[str], models: List[str]):
         self.api_keys = [k for k in api_keys if k.strip()]
-        self.models = models or ["gemini-3.5-flash"]
+        self.models = models or ["gemini-2.5-flash"]
         self._pairs: List[tuple] = [
             (k, m) for k in self.api_keys for m in self.models
         ]
@@ -245,7 +272,7 @@ class CopilotGenerator:
 
         self._gemini = _GeminiBackend(
             api_keys=all_gemini_keys,
-            models=gemini_models or ["gemini-3.5-flash"],
+            models=gemini_models or ["gemini-2.5-flash"],
         )
         self._nim = _NIMBackend(
             api_keys=nim_api_keys or [],
@@ -258,6 +285,7 @@ class CopilotGenerator:
         )
         self._ollama_enabled = ollama_enabled
         self._active_provider = active_provider.lower()
+        self._last_error: Optional[Exception] = None
 
     # ── Provider resolution ─────────────────────────────────────────────────
 
@@ -283,15 +311,30 @@ class CopilotGenerator:
 
     def _generate(self, prompt: str) -> Optional[str]:
         """Try each provider in order. Returns raw text or None if all fail."""
+        self._last_error = None
         for backend in self._provider_order():
             try:
                 text = backend.generate(prompt)
                 if text:
                     return text
             except Exception as e:
+                self._last_error = e
                 print(f"[Router] Backend {type(backend).__name__} failed: {e}")
                 continue
         return None
+
+    def _generate_json(self, prompt: str, action: str) -> Any:
+        """Run an LLM prompt expecting JSON, raising NoProviderError with cause on failure."""
+        if not self.client_active:
+            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
+        try:
+            raw = self._generate(prompt)
+            if raw:
+                return _parse_json_response(raw)
+        except Exception as e:
+            self._last_error = e
+            print(f"[{action}] Parse error: {e}")
+        raise NoProviderError(_classify_provider_error(self._last_error, action))
 
     @property
     def client_active(self) -> bool:
@@ -303,9 +346,6 @@ class CopilotGenerator:
 
     def analyze_job(self, job_text: str) -> Dict[str, Any]:
         """Module 1: Extract Job Requirements."""
-        if not self.client_active:
-            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
-
         prompt = f"""
 Analyze this job advertisement and return a JSON object with:
 - company: Company name
@@ -324,21 +364,10 @@ Job Advertisement:
 
 Return ONLY valid JSON. Do not include markdown tags.
 """
-        try:
-            raw = self._generate(prompt)
-            if raw:
-                return _parse_json_response(raw)
-        except Exception as e:
-            print(f"[analyze_job] Parse error: {e}")
-        raise NoProviderError(
-            "AI analysis failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
-        )
+        return self._generate_json(prompt, "AI analysis")
 
     def analyze_suitability(self, profile: Dict[str, Any], job_analysis: Dict[str, Any]) -> Dict[str, Any]:
         """Module 2 & 3: Match profile and produce Suitability and Gap Analysis."""
-        if not self.client_active:
-            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
-
         prompt = f"""
 Compare the candidate's Profile with the Job Analysis.
 Return a JSON object containing:
@@ -365,15 +394,7 @@ Job Analysis:
 
 Return ONLY valid JSON.
 """
-        try:
-            raw = self._generate(prompt)
-            if raw:
-                return _parse_json_response(raw)
-        except Exception as e:
-            print(f"[analyze_suitability] Parse error: {e}")
-        raise NoProviderError(
-            "AI analysis failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
-        )
+        return self._generate_json(prompt, "AI analysis")
 
     def plan_cover_letter(
         self,
@@ -389,9 +410,6 @@ Return ONLY valid JSON.
         - PhD / academic letters (motivation letters): hook → research & publications
           → why this lab (specific papers) → research vision & close.
         """
-        if not self.client_active:
-            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
-
         if style in ("phd", "academic"):
             structure = """
 Create a ONE-PAGE (~400-500 words) PhD motivation-letter structure for a specific professor/lab.
@@ -429,15 +447,7 @@ Strengths & Weaknesses:
 
 Return ONLY valid JSON.
 """
-        try:
-            raw = self._generate(prompt)
-            if raw:
-                return _parse_json_response(raw)
-        except Exception as e:
-            print(f"[plan_cover_letter] Parse error: {e}")
-        raise NoProviderError(
-            "Cover-letter planning failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
-        )
+        return self._generate_json(prompt, "Cover-letter planning")
 
     def generate_cover_letter(
         self,
@@ -448,9 +458,6 @@ Return ONLY valid JSON.
         style: str = "industrial",
     ) -> Dict[str, Any]:
         """Modules 6-9: Cover Letter Writer, Humanizer, Truthfulness Guard, Feedback."""
-        if not self.client_active:
-            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
-
         forbidden_list = settings.get("forbidden_phrases", [])
         tone_prefs = settings.get("tone_settings", {})
         phd_mode = style in ("phd", "academic")
@@ -520,15 +527,7 @@ Return a JSON object containing:
 
 Return ONLY valid JSON.
 """
-        try:
-            raw = self._generate(prompt)
-            if raw:
-                return _parse_json_response(raw)
-        except Exception as e:
-            print(f"[generate_cover_letter] Parse error: {e}")
-        raise NoProviderError(
-            "Cover-letter generation failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
-        )
+        return self._generate_json(prompt, "Cover-letter generation")
 
     def refine_cover_letter(
         self,
@@ -543,9 +542,6 @@ Return ONLY valid JSON.
         Iterative refinement: takes the existing cover letter and user feedback,
         then rewrites it addressing the specific issues raised.
         """
-        if not self.client_active:
-            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
-
         forbidden_list = settings.get("forbidden_phrases", [])
         tone_prefs = settings.get("tone_settings", {})
 
@@ -584,15 +580,7 @@ Return a JSON object containing:
 
 Return ONLY valid JSON.
 """
-        try:
-            raw = self._generate(prompt)
-            if raw:
-                return _parse_json_response(raw)
-        except Exception as e:
-            print(f"[refine_cover_letter] Parse error: {e}")
-        raise NoProviderError(
-            "Refinement failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
-        )
+        return self._generate_json(prompt, "Refinement")
 
     def parse_resume(self, resume_text: str) -> Dict[str, Any]:
         """
@@ -612,9 +600,6 @@ Return ONLY valid JSON.
             "links", "skills", "experience", "education", "projects", "publications",
             "certifications", "achievements", "languages", "hobbies", "additional_sections",
         }
-
-        if not self.client_active:
-            raise NoProviderError("No AI provider configured. Add your Gemini (or NIM/Ollama) key in Settings first.")
 
         prompt = f"""
 You are an expert resume/CV parser. Read EVERY section of the resume and map it into
@@ -654,20 +639,12 @@ RESUME TEXT:
 
 Return ONLY valid JSON. No markdown, no explanation.
 """
-        try:
-            raw = self._generate(prompt)
-            if raw:
-                parsed = _parse_json_response(raw)
-                # Validate required keys exist (list keys default to [], text to "").
-                for key in EMPTY_PROFILE:
-                    if key not in parsed:
-                        parsed[key] = [] if key in _LIST_KEYS else ""
-                return parsed
-        except Exception as e:
-            print(f"[parse_resume] Parse error: {e}")
-        raise NoProviderError(
-            "Resume parsing failed — your provider key may be invalid or out of quota. Check it in Settings and try again."
-        )
+        parsed = self._generate_json(prompt, "Resume parsing")
+        # Validate required keys exist (list keys default to [], text to "").
+        for key in EMPTY_PROFILE:
+            if key not in parsed:
+                parsed[key] = [] if key in _LIST_KEYS else ""
+        return parsed
 
     def extract_job_details(self, pasted_text: str) -> Dict[str, Any]:
         """
