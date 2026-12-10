@@ -6,6 +6,7 @@ import {
 import { API_BASE as API } from '../../lib/api'
 import type { AdminUserDetail as Detail, Notify } from '../../lib/types'
 import { LoadingBlock } from '../../components/ui'
+import { BarSeriesChart } from '../../components/MiniCharts'
 import { statusBadge } from '../../lib/types'
 
 function formatBytes(n: number): string {
@@ -183,6 +184,18 @@ export function AdminUserDetail({ uid, navigate, notify }: { uid: string; naviga
           </div>
         </div>
       </div>
+
+      {u.daily_activity && (
+        <div className="card">
+          <div className="card-header"><BriefcaseIcon size={15} color="var(--accent-light)" /><span className="card-title">Activity Over Time (14 Days)</span></div>
+          <div className="card-body">
+            <BarSeriesChart
+              unit=" actions"
+              data={u.daily_activity.map(d => ({ label: d.date.slice(5), value: d.count }))}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Danger zone */}
       <div className="card danger-zone">

@@ -281,6 +281,20 @@ class ActivityLog(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
+class RequestMetric(Base):
+    """Lightweight API request timing & status metrics for the admin telemetry dashboard."""
+
+    __tablename__ = "request_metrics"
+
+    id = Column(Integer, primary_key=True)
+    method = Column(String(10), nullable=False)
+    endpoint = Column(String(120), index=True, nullable=False)
+    status_code = Column(Integer, nullable=False)
+    duration_ms = Column(Integer, nullable=False)
+    user_id = Column(String(64), index=True, default="")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
 # "gemini-3.5-flash" is the default model offered when adding a new model.
