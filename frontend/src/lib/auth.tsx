@@ -3,6 +3,7 @@ import type { Session } from '@supabase/supabase-js'
 import { LockIcon, MailIcon, ShieldCheckIcon } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from './supabase'
 import { clearLastActive, getLastActive, setCachedToken, SESSION_IDLE_MS, touchLastActive } from './token'
+import { clearCachedSettings } from './settingsCache'
 
 // ── Context ──────────────────────────────────────────────────────────────────
 
@@ -84,7 +85,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(s)
       setCachedToken(s?.access_token ?? null)
       if (s) touchLastActive()
-      else clearLastActive()
+      else {
+        clearLastActive()
+        clearCachedSettings()
+      }
     })
 
     return () => {
@@ -119,6 +123,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function signOut() {
+    clearCachedSettings(session?.user?.id)
     await supabase?.auth.signOut()
   }
 
